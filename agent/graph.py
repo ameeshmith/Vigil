@@ -16,6 +16,7 @@ from agent.mcp_client import load_agent_mcp_tools, LOCAL_MCP_TOOLS
 from mcp_server.stats import compute_disproportionality
 from mcp_server.openfda_client import OpenFDAClient, strip_drug_dosage
 from mcp_server.pubmed_client import PubMedClient
+from mcp_server.query_router import parse_clinical_query
 
 openfda = OpenFDAClient()
 pubmed = PubMedClient()
@@ -58,11 +59,40 @@ If it is already a generic name, respond with:
 
 async def intake_node(state: AgentState) -> Dict[str, Any]:
     """Normalize drug name and query initial FAERS reaction pool to ensure drug exists."""
-    drug = state.drug.strip()
-    clean_name = strip_drug_dosage(drug)
-    state.normalized_drug = clean_name.title()
-    add_event(state, "intake", "node_start", f"Initiating intake and normalization for drug: '{drug}'")
+    raw_query = state.drug.strip()
+    add_event(state, "intake", "node_start", f"Initiating clinical intake and domain guardrail check for: '{raw_query}'")
     
+    # 1. Parse clinical query and evaluate domain guardrail
+    parsed = await parse_clinical_query(raw_query, api_key=state.api_key)
+    
+    if not parsed.is_in_domain:
+        err_msg = (
+            parsed.out_of_domain_reason or 
+            "Vigil AI is a specialized clinical pharmacovigilance assistant. Non-pharmacological queries are not supported."
+        )
+        add_event(state, "intake", "error", err_msg)
+        state.error = err_msg
+        return {
+            "normalized_drug": raw_query,
+            "candidate_reactions": [],
+            "error": err_msg,
+            "events": state.events
+        }
+
+    # Populate clinical context
+    state.clinical_intent = parsed.clinical_intent
+    state.is_placebo_question = parsed.is_placebo_question
+    state.reported_reactions = parsed.reported_reactions
+
+    # Pre-select user's reported symptom if not already set
+    if parsed.reported_reactions and not state.selected_reactions:
+        state.selected_reactions = [r.strip().upper() for r in parsed.reported_reactions]
+
+    # Resolve target drug
+    target_drug = parsed.resolved_generic or parsed.primary_drug or raw_query
+    clean_name = strip_drug_dosage(target_drug)
+    state.normalized_drug = clean_name.title()
+
     # Tool call: search_faers_reactions
     add_event(state, "intake", "tool_call", f"Querying openFDA FAERS for top adverse reaction terms: '{clean_name}'", {
         "tool": "search_faers_reactions",
@@ -76,7 +106,7 @@ async def intake_node(state: AgentState) -> Dict[str, Any]:
     # If not found or low report volume (< 5 reactions), attempt clinical generic resolution
     if len(reactions) < 5:
         add_event(state, "intake", "node_step", f"Low or zero reports for trade name '{clean_name}'. Resolving active pharmaceutical ingredients...")
-        resolved = await resolve_drug_active_ingredient(drug, api_key=state.api_key)
+        resolved = await resolve_drug_active_ingredient(raw_query, api_key=state.api_key)
         if resolved and resolved.get("generic_name") and resolved["generic_name"].strip().upper() != clean_name.upper():
             gen_name = resolved["generic_name"].strip().upper()
             add_event(state, "intake", "tool_call", f"Querying FAERS for resolved active generic ingredient: '{gen_name}'", {
@@ -90,7 +120,7 @@ async def intake_node(state: AgentState) -> Dict[str, Any]:
                 source_url = faers_res_gen.get("source_url", source_url)
                 notes = resolved.get("notes", "")
                 state.normalized_drug = gen_name.title()
-                add_event(state, "intake", "node_step", f"Successfully resolved '{drug}' -> '{gen_name.title()}' ({len(reactions)} reaction terms found in FAERS). {notes}")
+                add_event(state, "intake", "node_step", f"Successfully resolved '{raw_query}' -> '{gen_name.title()}' ({len(reactions)} reaction terms found in FAERS). {notes}")
 
     add_event(state, "intake", "tool_result", f"Retrieved {len(reactions)} reaction candidates from openFDA", {
         "tool": "search_faers_reactions",
@@ -100,7 +130,13 @@ async def intake_node(state: AgentState) -> Dict[str, Any]:
     })
 
     if not reactions:
-        err_msg = f"No adverse event records found in openFDA FAERS for '{drug}'. FAERS predominantly tracks US-licensed brand names and generic active ingredients."
+        if "drug x" in raw_query.lower() or raw_query.lower() in ["x", "drug_x"]:
+            err_msg = (
+                "Query references a placeholder 'drug X'. OpenFDA FAERS tracks real-world pharmacovigilance reports for approved pharmaceutical products. "
+                "To evaluate causality vs. placebo, please specify an actual pharmaceutical compound or medication (e.g., 'Atorvastatin', 'Ozempic', 'Metformin', 'Dolo 650')."
+            )
+        else:
+            err_msg = f"No adverse event records found in openFDA FAERS for '{raw_query}'. FAERS predominantly tracks US-licensed brand names and generic active ingredients."
         add_event(state, "intake", "error", err_msg)
         return {
             "normalized_drug": state.normalized_drug,
@@ -113,6 +149,10 @@ async def intake_node(state: AgentState) -> Dict[str, Any]:
     return {
         "normalized_drug": state.normalized_drug,
         "candidate_reactions": reactions,
+        "clinical_intent": state.clinical_intent,
+        "is_placebo_question": state.is_placebo_question,
+        "reported_reactions": state.reported_reactions,
+        "selected_reactions": state.selected_reactions,
         "events": state.events
     }
 
@@ -346,12 +386,26 @@ async def writer_node(state: AgentState) -> Dict[str, Any]:
     evidence_summary = "\n".join(lines)
     critic_notes = f"\nPrevious Critic Feedback: {state.critic_feedback}" if state.critic_feedback else ""
 
-    prompt = f"""You are a junior drug safety scientist writing an executive pharmacovigilance assessment.
+    clinical_focus = ""
+    if state.is_placebo_question or "placebo" in (state.clinical_intent or "").lower():
+        clinical_focus = """
+SPECIAL CLINICAL INQUIRY:
+The clinician or user specifically inquired about causality vs. placebo effect or background incidence.
+In your detailed findings, you MUST dedicate an explicit section titled '### Causality, Background Incidence & Placebo Assessment':
+- Analyze whether the reported symptom shows genuine statistical disproportionality in FAERS (PRR >= 2.0, chi2 >= 4.0).
+- Confirm whether the symptom is an established, labeled adverse reaction in the FDA package insert or an unverified event.
+- Contrast true pharmacodynamic adverse reactions with non-specific background incidence or nocebo/placebo phenomena commonly seen in clinical trials.
+- Emphasize that spontaneous reporting (FAERS) shows correlation and statistical disproportionality, but cannot prove individual clinical causation without formal epidemiological incidence denominators.
+"""
+
+    prompt = f"""You are a senior drug safety scientist writing an executive pharmacovigilance assessment.
 Drug: {state.normalized_drug}
+Clinical Intent: {state.clinical_intent or 'Comprehensive safety evaluation'}
 
 GROUND TRUTH TOOL EVIDENCE (Never invent numbers or alter statistics):
 {evidence_summary}
 {critic_notes}
+{clinical_focus}
 
 MANDATORY RULES:
 1. Every statistical number (PRR, ROR, counts a, b, c, d, chi-square) in your text must match the ground truth numbers above.

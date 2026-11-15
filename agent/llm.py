@@ -6,8 +6,15 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
 from agent.state import FinalAssessment
 
-DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-DEFAULT_CRITIC_MODEL = os.environ.get("GROQ_CRITIC_MODEL", "llama-3.3-70b-versatile")
+DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+DEFAULT_CRITIC_MODEL = os.environ.get("GROQ_CRITIC_MODEL", "openai/gpt-oss-120b")
+
+FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile"
+]
 
 def get_chat_model(
     model_name: Optional[str] = None,
@@ -24,7 +31,7 @@ def get_chat_model(
         api_key=resolved_api_key or "gsk_dummy_key_for_testing",
         model=model_name,
         temperature=temperature,
-        max_retries=0  # Handled in custom resilient loop for SSE trace visibility
+        max_retries=1
     )
 
 async def call_llm_with_resilience(
@@ -67,8 +74,20 @@ async def call_llm_with_resilience(
                         on_trace_event("warning", f"Rate limited by Groq API (429). Retrying in {wait_time:.1f}s (attempt {attempt+1}/{max_429_retries})...")
                     await asyncio.sleep(wait_time)
                     wait_time = min(30.0, wait_time * 2.0)
+                elif "404" in err_str or "model_not_found" in err_str:
+                    # Model not found or deprecated, switch to available fallback model
+                    current_model = getattr(llm, "model_name", "")
+                    for fb_model in FALLBACK_MODELS:
+                        if fb_model != current_model:
+                            if on_trace_event:
+                                on_trace_event("warning", f"Groq model '{current_model}' unavailable. Falling back to '{fb_model}'...")
+                            llm.model_name = fb_model
+                            bound_llm = llm.bind_tools(tools, tool_choice="auto") if tools else llm
+                            break
+                    await asyncio.sleep(0.5)
+                    continue
                 else:
-                    # Non-429 error (could be malformed JSON or tool call format error)
+                    # Non-retriable error
                     break
 
         if not success:

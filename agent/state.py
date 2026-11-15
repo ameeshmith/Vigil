@@ -70,5 +70,8 @@ class AgentState(BaseModel):
     run_id: str = ""
     api_key: Optional[str] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
+    clinical_intent: str = ""
+    is_placebo_question: bool = False
+    reported_reactions: List[str] = Field(default_factory=list)
     error: Optional[str] = None
 

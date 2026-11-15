@@ -11,16 +11,12 @@ import uuid
 import asyncio
 from typing import Dict, Any, List, Optional
 from mcp.server.fastmcp import FastMCP, Context
-from langgraph.types import Command
-from langchain_core.messages import SystemMessage, HumanMessage
 
-from agent.state import AgentState, FinalAssessment
-from agent.graph import build_safety_agent_graph, get_default_checkpointer
-from agent.llm import get_chat_model
 from mcp_server.stats import compute_disproportionality as compute_stats
 from mcp_server.openfda_client import OpenFDAClient
 from mcp_server.pubmed_client import PubMedClient
 from mcp_server.constants import DISCLAIMER, current_iso_timestamp
+from mcp_server.query_router import parse_clinical_query
 
 PORT = int(os.environ.get("MCP_PORT", 8001))
 HOST = os.environ.get("MCP_HOST", "127.0.0.1")
@@ -31,9 +27,15 @@ mcp = FastMCP("VigilAI", host=HOST, port=PORT)
 openfda = OpenFDAClient()
 pubmed = PubMedClient()
 
-# Shared persistent checkpointer & compiled graph
-CHECKPOINTER = get_default_checkpointer()
-GRAPH = build_safety_agent_graph(checkpointer=CHECKPOINTER)
+# Lazy-loaded graph instance for ultra-fast startup under stdio
+_GRAPH = None
+
+def get_graph():
+    global _GRAPH
+    if _GRAPH is None:
+        from agent.graph import build_safety_agent_graph, get_default_checkpointer
+        _GRAPH = build_safety_agent_graph(checkpointer=get_default_checkpointer())
+    return _GRAPH
 
 
 def extract_groq_api_key(groq_api_key: Optional[str] = None, ctx: Optional[Context] = None) -> str:
@@ -82,13 +84,14 @@ def save_run_record(run_id: str, data: Dict[str, Any]) -> str:
 async def search_faers_reactions(drug: str, limit: int = 15) -> Dict[str, Any]:
     """
     Search top MedDRA adverse drug reaction terms and report counts for a drug from FDA FAERS.
+    Supports brand names, foreign trade names, combination products, and clinical queries.
     
     WHEN TO USE:
     Call this first to discover candidate adverse events associated with a drug before
     calculating statistical disproportionality.
     
     INPUTS:
-    - drug: Name of the pharmaceutical substance or brand (e.g. 'Atorvastatin', 'Ozempic')
+    - drug: Name of the pharmaceutical substance, brand, foreign name, or clinical query (e.g. 'Atorvastatin', 'Ozempic', 'Dolo 650', 'Augmentin')
     - limit: Number of top reactions to return (default: 15, max: 50)
     
     OUTPUTS:
@@ -98,7 +101,24 @@ async def search_faers_reactions(drug: str, limit: int = 15) -> Dict[str, Any]:
     - disclaimer: Educational/research disclaimer
     """
     print(f"[Vigil MCP] search_faers_reactions called: drug={drug!r}, limit={limit}", file=sys.stderr)
-    res = await openfda.search_faers_reactions(drug=drug, limit=limit)
+    parsed = await parse_clinical_query(drug)
+    if not parsed.is_in_domain:
+        return {
+            "drug": drug,
+            "matched_field": None,
+            "count_reactions": 0,
+            "reactions": [],
+            "source_url": "",
+            "data_source": "openFDA FAERS event.json",
+            "retrieved_at": current_iso_timestamp(),
+            "status": "out_of_domain",
+            "error": parsed.out_of_domain_reason,
+            "disclaimer": DISCLAIMER
+        }
+
+    target_drug = parsed.resolved_generic or parsed.primary_drug or drug
+    res = await openfda.search_faers_reactions(drug=target_drug, limit=limit)
+    res["original_query"] = drug
     print(f"[Vigil MCP] search_faers_reactions result: status={res.get('status')}, reactions={res.get('count_reactions')}, matched={res.get('matched_drug')}", file=sys.stderr)
     return res
 
@@ -119,14 +139,31 @@ async def get_faers_totals(drug: str, reaction: str) -> Dict[str, Any]:
     - d: Other Drugs + Other Reactions (total_faers - a - b - c)
     
     INPUTS:
-    - drug: Target drug name (e.g. 'Simvastatin')
+    - drug: Target drug name or brand (e.g. 'Simvastatin', 'Lipitor', 'Dolo 650')
     - reaction: Target MedDRA Preferred Term (e.g. 'Rhabdomyolysis')
     
     OUTPUTS:
     - a, b, c, d integers, totals, source_urls, data_source, retrieved_at, disclaimer.
     """
     print(f"[Vigil MCP] get_faers_totals called: drug={drug!r}, reaction={reaction!r}", file=sys.stderr)
-    res = await openfda.get_faers_totals(drug=drug, reaction=reaction)
+    parsed = await parse_clinical_query(drug)
+    if not parsed.is_in_domain:
+        return {
+            "drug": drug,
+            "reaction": reaction,
+            "a": 0, "b": 0, "c": 0, "d": 0,
+            "total_drug": 0, "total_reaction": 0, "total_faers": 0,
+            "source_urls": [],
+            "data_source": "openFDA FAERS event.json",
+            "retrieved_at": current_iso_timestamp(),
+            "status": "out_of_domain",
+            "error": parsed.out_of_domain_reason,
+            "disclaimer": DISCLAIMER
+        }
+
+    target_drug = parsed.resolved_generic or parsed.primary_drug or drug
+    res = await openfda.get_faers_totals(drug=target_drug, reaction=reaction)
+    res["original_query"] = drug
     print(f"[Vigil MCP] get_faers_totals result: status={res.get('status')}, a={res.get('a')}, b={res.get('b')}, c={res.get('c')}, d={res.get('d')}", file=sys.stderr)
     return res
 
@@ -168,13 +205,14 @@ def compute_disproportionality(a: int, b: int, c: int, d: int) -> Dict[str, Any]
 async def get_label_sections(drug: str) -> Dict[str, Any]:
     """
     Retrieve official FDA package insert sections (Boxed Warning, Warnings & Precautions, Adverse Reactions).
+    Supports international trade names, foreign brands, and INN/USAN cross-resolution.
     
     WHEN TO USE:
     Query this to inspect the official regulatory prescribing information for a drug to
     verify if an adverse reaction is already known and labeled.
     
     INPUTS:
-    - drug: Drug name (e.g. 'Semaglutide')
+    - drug: Drug name, brand, or clinical query (e.g. 'Semaglutide', 'Ozempic', 'Paracetamol', 'Dolo 650')
     
     OUTPUTS:
     - sections: Dict with 'boxed_warning', 'warnings_and_precautions', 'adverse_reactions'
@@ -182,7 +220,23 @@ async def get_label_sections(drug: str) -> Dict[str, Any]:
     - source_url, data_source, retrieved_at, disclaimer.
     """
     print(f"[Vigil MCP] get_label_sections called: drug={drug!r}", file=sys.stderr)
-    res = await openfda.get_label_sections(drug=drug)
+    parsed = await parse_clinical_query(drug)
+    if not parsed.is_in_domain:
+        return {
+            "drug": drug,
+            "has_label": False,
+            "sections": {"boxed_warning": "", "warnings_and_precautions": "", "adverse_reactions": ""},
+            "source_url": "",
+            "data_source": "openFDA label.json",
+            "retrieved_at": current_iso_timestamp(),
+            "status": "out_of_domain",
+            "error": parsed.out_of_domain_reason,
+            "disclaimer": DISCLAIMER
+        }
+
+    target_drug = parsed.resolved_generic or parsed.primary_drug or drug
+    res = await openfda.get_label_sections(drug=target_drug)
+    res["original_query"] = drug
     print(f"[Vigil MCP] get_label_sections result: status={res.get('status')}, has_label={res.get('has_label')}, matched={res.get('matched_drug')}", file=sys.stderr)
     return res
 
@@ -197,8 +251,8 @@ async def check_reaction_in_label(drug: str, reaction: str) -> Dict[str, Any]:
     or UNLABELED (potential new prospective safety signal).
     
     INPUTS:
-    - drug: Drug name (e.g. 'Atorvastatin')
-    - reaction: Adverse reaction term (e.g. 'Pancreatitis')
+    - drug: Drug name, brand, or query (e.g. 'Atorvastatin', 'Lipitor', 'Paracetamol')
+    - reaction: Adverse reaction term (e.g. 'Pancreatitis', 'Hepatotoxicity')
     
     OUTPUTS:
     - is_in_label: boolean
@@ -206,7 +260,25 @@ async def check_reaction_in_label(drug: str, reaction: str) -> Dict[str, Any]:
     - snippet: Contextual verbatim snippet (< 500 characters) showing the exact labeling text
     """
     print(f"[Vigil MCP] check_reaction_in_label called: drug={drug!r}, reaction={reaction!r}", file=sys.stderr)
-    res = await openfda.check_reaction_in_label(drug=drug, reaction=reaction)
+    parsed = await parse_clinical_query(drug)
+    if not parsed.is_in_domain:
+        return {
+            "drug": drug,
+            "reaction": reaction,
+            "is_in_label": False,
+            "section": "None",
+            "snippet": parsed.out_of_domain_reason,
+            "source_url": "",
+            "data_source": "openFDA label.json",
+            "retrieved_at": current_iso_timestamp(),
+            "status": "out_of_domain",
+            "error": parsed.out_of_domain_reason,
+            "disclaimer": DISCLAIMER
+        }
+
+    target_drug = parsed.resolved_generic or parsed.primary_drug or drug
+    res = await openfda.check_reaction_in_label(drug=target_drug, reaction=reaction)
+    res["original_query"] = drug
     print(f"[Vigil MCP] check_reaction_in_label result: is_in_label={res.get('is_in_label')}, section={res.get('section')}, matched={res.get('matched_drug')}", file=sys.stderr)
     return res
 
@@ -279,15 +351,37 @@ async def investigate_signal(
             "retrieved_at": current_iso_timestamp()
         }
 
+    # Clinical query domain validation & entity resolution
+    parsed = await parse_clinical_query(drug, api_key=api_key)
+    if not parsed.is_in_domain:
+        return {
+            "status": "out_of_domain",
+            "run_id": "",
+            "drug": drug,
+            "error": parsed.out_of_domain_reason or "Non-pharmacological query rejected by domain guardrail.",
+            "disclaimer": DISCLAIMER,
+            "retrieved_at": current_iso_timestamp()
+        }
+
+    target_drug = parsed.resolved_generic or parsed.primary_drug or drug
+    target_event = event.strip().upper() if event and event.strip() else (
+        parsed.reported_reactions[0].upper() if parsed.reported_reactions else None
+    )
+
+    from agent.state import AgentState
+
     run_id = f"mcp_{uuid.uuid4().hex[:12]}"
     config = {"configurable": {"thread_id": run_id}}
 
-    selected_rxns = [event.strip().upper()] if event and event.strip() else []
+    selected_rxns = [target_event] if target_event else []
     initial_state = AgentState(
-        drug=drug,
+        drug=target_drug,
         run_id=run_id,
         api_key=api_key,
-        selected_reactions=selected_rxns
+        selected_reactions=selected_rxns,
+        clinical_intent=parsed.clinical_intent,
+        is_placebo_question=parsed.is_placebo_question,
+        reported_reactions=parsed.reported_reactions
     )
 
     stage_progress = {
@@ -299,15 +393,17 @@ async def investigate_signal(
         "human_review": (100, "Evaluating human review safety threshold...")
     }
 
+    graph = get_graph()
+
     try:
         if ctx:
-            await ctx.report_progress(5, 100, f"Initiating Vigil AI investigation for {drug}...")
-            await ctx.info(f"Starting investigation for {drug} (run_id: {run_id})")
+            await ctx.report_progress(5, 100, f"Initiating Vigil AI investigation for {target_drug}...")
+            await ctx.info(f"Starting investigation for {target_drug} (run_id: {run_id})")
 
         # Stream graph updates with 90-second timeout guard
         async def run_stream():
             last_node = ""
-            async for step in GRAPH.astream(initial_state.model_dump(), config=config, stream_mode="updates"):
+            async for step in graph.astream(initial_state.model_dump(), config=config, stream_mode="updates"):
                 if isinstance(step, dict):
                     for node_name in step.keys():
                         last_node = node_name
@@ -323,7 +419,7 @@ async def investigate_signal(
         await asyncio.wait_for(run_stream(), timeout=90.0)
 
         # Inspect final checkpoint snapshot
-        snapshot = GRAPH.get_state(config)
+        snapshot = graph.get_state(config)
         state_vals = snapshot.values
 
         # Check for intake failure (drug not found)
@@ -447,8 +543,9 @@ async def resume_investigation(
     OUTPUTS:
     - Final validated structured safety assessment report.
     """
+    graph = get_graph()
     config = {"configurable": {"thread_id": run_id}}
-    snapshot = GRAPH.get_state(config)
+    snapshot = graph.get_state(config)
 
     if not snapshot.values:
         # Check if saved run file exists
@@ -481,13 +578,14 @@ async def resume_investigation(
         await ctx.report_progress(50, 100, f"Resuming investigation with decision: '{clean_action}'...")
         await ctx.info(f"Resuming {run_id} with decision '{clean_action}'")
 
+    from langgraph.types import Command
     resume_cmd = Command(resume=resume_payload)
 
     try:
-        async for _ in GRAPH.astream(resume_cmd, config=config, stream_mode="updates"):
+        async for _ in graph.astream(resume_cmd, config=config, stream_mode="updates"):
             pass
 
-        updated_snapshot = GRAPH.get_state(config)
+        updated_snapshot = graph.get_state(config)
         state_vals = updated_snapshot.values
         sa = state_vals.get("structured_assessment")
         evidence_dict = {
@@ -552,14 +650,40 @@ async def compare_drugs(
     clean_event = event.strip().upper()
     timestamp = current_iso_timestamp()
 
+    parsed_a = await parse_clinical_query(drug_a)
+    parsed_b = await parse_clinical_query(drug_b)
+
+    if not parsed_a.is_in_domain:
+        return {
+            "status": "out_of_domain",
+            "drug_a": drug_a,
+            "drug_b": drug_b,
+            "error": f"Drug A: {parsed_a.out_of_domain_reason}",
+            "disclaimer": DISCLAIMER,
+            "retrieved_at": timestamp
+        }
+
+    if not parsed_b.is_in_domain:
+        return {
+            "status": "out_of_domain",
+            "drug_a": drug_a,
+            "drug_b": drug_b,
+            "error": f"Drug B: {parsed_b.out_of_domain_reason}",
+            "disclaimer": DISCLAIMER,
+            "retrieved_at": timestamp
+        }
+
+    target_a = parsed_a.resolved_generic or parsed_a.primary_drug or drug_a
+    target_b = parsed_b.resolved_generic or parsed_b.primary_drug or drug_b
+
     if ctx:
-        await ctx.report_progress(20, 100, f"Querying FAERS totals for {drug_a} & {drug_b}...")
+        await ctx.report_progress(20, 100, f"Querying FAERS totals for {target_a} & {target_b}...")
 
     # Concurrently fetch FAERS totals and label checks for both drugs
-    t_a_task = openfda.get_faers_totals(drug_a, clean_event)
-    t_b_task = openfda.get_faers_totals(drug_b, clean_event)
-    lbl_a_task = openfda.check_reaction_in_label(drug_a, clean_event)
-    lbl_b_task = openfda.check_reaction_in_label(drug_b, clean_event)
+    t_a_task = openfda.get_faers_totals(target_a, clean_event)
+    t_b_task = openfda.get_faers_totals(target_b, clean_event)
+    lbl_a_task = openfda.check_reaction_in_label(target_a, clean_event)
+    lbl_b_task = openfda.check_reaction_in_label(target_b, clean_event)
 
     t_a, t_b, lbl_a, lbl_b = await asyncio.gather(t_a_task, t_b_task, lbl_a_task, lbl_b_task)
 
@@ -597,6 +721,8 @@ Drug B ({drug_b}):
 Highlight relative reporting rates and labeling discrepancies objectively. Do not fabricate numbers.
 """
         try:
+            from agent.llm import get_chat_model
+            from langchain_core.messages import SystemMessage, HumanMessage
             llm = get_chat_model(temperature=0.0, api_key=api_key)
             resp = await llm.ainvoke([
                 SystemMessage(content="You are a clinical pharmacovigilance specialist. Output strictly the comparative narrative."),
@@ -685,8 +811,9 @@ async def get_report(run_id: str) -> Dict[str, Any]:
                 return {"status": "error", "error": f"Failed reading report file: {str(e)}"}
 
     # 2. Check active checkpoints
+    graph = get_graph()
     config = {"configurable": {"thread_id": run_id}}
-    snapshot = GRAPH.get_state(config)
+    snapshot = graph.get_state(config)
     if snapshot.values:
         state_vals = snapshot.values
         sa = state_vals.get("structured_assessment")
