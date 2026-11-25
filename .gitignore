@@ -45,3 +45,7 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 
+
+# SQLite WAL/shared-memory sidecars (may contain checkpointed run state)
+*.db-wal
+*.db-shm

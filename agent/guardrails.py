@@ -30,10 +30,10 @@ def gather_known_numbers_from_evidence(evidence: Dict[str, ReactionEvidence]) ->
     for ev in evidence.values():
         vals = [
             ev.a, ev.b, ev.c, ev.d,
-            ev.total_drug, ev.total_reaction,
+            ev.total_drug, ev.total_reaction, ev.n_total,
             ev.prr, ev.prr_ci_lower, ev.prr_ci_upper,
             ev.ror, ev.ror_ci_lower, ev.ror_ci_upper,
-            ev.chi_square
+            ev.chi_square, ev.chi_square_pearson, ev.chi_square_yates
         ]
         for v in vals:
             if v is not None:

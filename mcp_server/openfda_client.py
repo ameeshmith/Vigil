@@ -420,8 +420,16 @@ class OpenFDAClient:
 
     async def get_label_sections(self, drug: str) -> Dict[str, Any]:
         """
-        Retrieve Boxed Warning, Warnings and Precautions, and Adverse Reactions
-        sections from openFDA drug labels.
+        Retrieve all core FDA package insert sections from openFDA drug labels:
+        - Boxed Warning
+        - Warnings and Precautions
+        - Adverse Reactions
+        - Contraindications
+        - Drug Interactions
+        - Indications and Usage
+        - Overdosage
+
+        Also extracts active ingredients and combination drug status.
         Supports sanitized inputs and international INN/USAN synonym resolution.
         """
         timestamp = current_iso_timestamp()
@@ -438,6 +446,16 @@ class OpenFDAClient:
 
         last_url = ""
         matched_drug = None
+
+        empty_sections = {
+            "boxed_warning": "",
+            "warnings_and_precautions": "",
+            "adverse_reactions": "",
+            "contraindications": "",
+            "drug_interactions": "",
+            "indications_and_usage": "",
+            "overdosage": ""
+        }
 
         for term in trial_terms:
             clean_term = term.strip().upper()
@@ -459,20 +477,55 @@ class OpenFDAClient:
                 last_url = url
                 if status == 200 and "results" in data and len(data["results"]) > 0:
                     label = data["results"][0]
+                    openfda_meta = label.get("openfda", {})
+
+                    # Extract active moieties and combination status
+                    substance_names = openfda_meta.get("substance_name", [])
+                    generic_names = openfda_meta.get("generic_name", [])
+                    brand_names = openfda_meta.get("brand_name", [])
+
+                    active_ingredients = []
+                    if substance_names:
+                        active_ingredients = [s.title() for s in substance_names]
+                    elif generic_names:
+                        # Split by ' and ' or comma if combination
+                        for g in generic_names:
+                            parts = re.split(r'\s+and\s+|,\s*', g, flags=re.IGNORECASE)
+                            active_ingredients.extend([p.strip().title() for p in parts if p.strip()])
+
+                    is_combination = (
+                        len(substance_names) > 1 or
+                        any(" and " in g.lower() for g in generic_names) or
+                        len(active_ingredients) > 1
+                    )
 
                     boxed_warning = " ".join(label.get("boxed_warning", []))
-                    warnings_and_precautions = " ".join(label.get("warnings_and_precautions", []) or label.get("warnings", []))
+                    warnings_and_precautions = " ".join(
+                        label.get("warnings_and_precautions", []) or label.get("warnings", [])
+                    )
                     adverse_reactions = " ".join(label.get("adverse_reactions", []))
+                    contraindications = " ".join(label.get("contraindications", []))
+                    drug_interactions = " ".join(label.get("drug_interactions", []))
+                    indications_and_usage = " ".join(label.get("indications_and_usage", []))
+                    overdosage = " ".join(label.get("overdosage", []))
+
                     matched_drug = term
 
                     return {
                         "drug": drug,
                         "matched_drug": matched_drug,
                         "has_label": True,
+                        "is_combination": is_combination,
+                        "active_ingredients": active_ingredients,
+                        "brand_names": [b.title() for b in brand_names[:5]],
                         "sections": {
-                            "boxed_warning": boxed_warning[:4000],
-                            "warnings_and_precautions": warnings_and_precautions[:6000],
-                            "adverse_reactions": adverse_reactions[:6000]
+                            "boxed_warning": boxed_warning[:5000],
+                            "warnings_and_precautions": warnings_and_precautions[:8000],
+                            "adverse_reactions": adverse_reactions[:8000],
+                            "contraindications": contraindications[:5000],
+                            "drug_interactions": drug_interactions[:5000],
+                            "indications_and_usage": indications_and_usage[:6000],
+                            "overdosage": overdosage[:4000]
                         },
                         "source_url": url,
                         "data_source": "openFDA label.json",
@@ -485,11 +538,10 @@ class OpenFDAClient:
             "drug": drug,
             "matched_drug": None,
             "has_label": False,
-            "sections": {
-                "boxed_warning": "",
-                "warnings_and_precautions": "",
-                "adverse_reactions": ""
-            },
+            "is_combination": False,
+            "active_ingredients": [],
+            "brand_names": [],
+            "sections": empty_sections,
             "source_url": last_url,
             "data_source": "openFDA label.json",
             "retrieved_at": timestamp,
@@ -497,32 +549,24 @@ class OpenFDAClient:
             "disclaimer": DISCLAIMER
         }
 
-    async def check_reaction_in_label(self, drug: str, reaction: str) -> Dict[str, Any]:
+    def evaluate_reaction_against_sections(
+        self,
+        drug: str,
+        reaction: str,
+        sections: Dict[str, str],
+        matched_drug: Optional[str] = None,
+        source_url: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
-        Check if a reaction term is present in any label section, returning
-        the matching section and a context snippet under 500 characters.
+        Synchronously evaluate a reaction term against extracted FDA label sections
+        with strict regulatory hierarchy and section attribution.
         """
         timestamp = current_iso_timestamp()
-        label_res = await self.get_label_sections(drug)
-        if not label_res.get("has_label"):
-            return {
-                "drug": drug,
-                "reaction": reaction,
-                "is_in_label": False,
-                "section": "None",
-                "snippet": "No FDA drug label found for this drug or its common synonyms.",
-                "source_url": label_res.get("source_url", OPENFDA_LABEL_URL),
-                "data_source": "openFDA label.json",
-                "retrieved_at": timestamp,
-                "disclaimer": DISCLAIMER
-            }
-
-        sections = label_res.get("sections", {})
         reaction_terms = [reaction.lower()]
         parts = reaction.lower().split()
         if len(parts) > 1:
             reaction_terms.append(" ".join(parts[-2:]))
-            reaction_terms.extend([p for p in parts if len(p) > 3])
+            reaction_terms.extend([p for p in parts if len(p) > 3 and p not in {"acute", "chronic", "with", "from"}])
 
         rxn_lower = reaction.lower()
         if any(h in rxn_lower for h in ["hepatic", "hepatotoxicity", "liver"]):
@@ -531,47 +575,124 @@ class OpenFDAClient:
             reaction_terms.extend(["kidney", "renal", "nephro"])
         elif any(c in rxn_lower for c in ["cardiac", "cardiovascular", "heart"]):
             reaction_terms.extend(["cardiac", "heart", "myocardial"])
+        elif any(p in rxn_lower for p in ["pancreatitis", "pancreatic"]):
+            reaction_terms.extend(["pancreatitis", "pancreatic"])
+        elif any(r in rxn_lower for r in ["rhabdomyolysis", "myopathy", "muscle"]):
+            reaction_terms.extend(["rhabdomyolysis", "myopathy", "muscle pain"])
 
-        section_priority = ["boxed_warning", "warnings_and_precautions", "adverse_reactions"]
+        section_definitions = [
+            ("adverse_reactions", "Adverse Reactions", "LABELED_ADVERSE_REACTION", True,
+             "Explicitly listed in the official FDA Adverse Reactions section as an established drug-induced adverse event."),
+            ("boxed_warning", "Boxed Warning", "LABELED_BOXED_WARNING", True,
+             "Documented in an FDA Boxed Warning (Black Box Warning), indicating severe risk requiring clinician monitoring."),
+            ("warnings_and_precautions", "Warnings and Precautions", "LABELED_WARNING_PRECAUTION", False,
+             "Documented in Warnings and Precautions as a clinical risk factor or monitoring precaution; not formally classified as a primary adverse reaction listing."),
+            ("contraindications", "Contraindications", "CONTRAINDICATED", False,
+             "Listed in Contraindications as a pre-existing medical state in which the medication must not be administered."),
+            ("indications_and_usage", "Indications and Usage", "INDICATION_USAGE", False,
+             "Documented under Indications and Usage as the primary pathology being treated; represents potential confounding by indication rather than an adverse reaction."),
+            ("drug_interactions", "Drug Interactions", "DRUG_INTERACTION", False,
+             "Documented in Drug Interactions as a pharmacodynamic or pharmacokinetic interaction risk with concomitant agents."),
+            ("overdosage", "Overdosage", "OVERDOSE_ONLY", False,
+             "Documented strictly under Overdosage; reflects toxic manifestations observed upon supra-therapeutic exposure.")
+        ]
 
-        for sec_name in section_priority:
-            text = sections.get(sec_name, "")
-            if not text:
+        found_matches = []
+
+        for sec_key, sec_title, status_code, is_explicit_adr, evidence_class in section_definitions:
+            sec_text = sections.get(sec_key, "")
+            if not sec_text:
                 continue
-            text_lower = text.lower()
+            text_lower = sec_text.lower()
             for term in reaction_terms:
                 idx = text_lower.find(term)
                 if idx != -1:
                     start = max(0, idx - 150)
-                    end = min(len(text), idx + len(term) + 250)
-                    snippet = text[start:end].replace("\n", " ").strip()
+                    end = min(len(sec_text), idx + len(term) + 250)
+                    snippet = sec_text[start:end].replace("\n", " ").strip()
                     if start > 0:
                         snippet = "..." + snippet
-                    if end < len(text):
+                    if end < len(sec_text):
                         snippet = snippet + "..."
                     snippet = snippet[:490]
-                    return {
-                        "drug": drug,
-                        "matched_drug": label_res.get("matched_drug", drug),
-                        "reaction": reaction,
-                        "is_in_label": True,
-                        "section": sec_name,
-                        "snippet": snippet,
-                        "source_url": label_res.get("source_url"),
-                        "data_source": "openFDA label.json",
-                        "retrieved_at": timestamp,
-                        "disclaimer": DISCLAIMER
-                    }
+                    found_matches.append({
+                        "section_key": sec_key,
+                        "exact_fda_document_section": sec_title,
+                        "label_status": status_code,
+                        "is_explicitly_adverse_reaction": is_explicit_adr,
+                        "classification_of_evidence": evidence_class,
+                        "supporting_text": snippet
+                    })
+                    break
+
+        resolved_source_url = source_url or OPENFDA_LABEL_URL
+
+        if found_matches:
+            primary = found_matches[0]
+            return {
+                "drug": drug,
+                "matched_drug": matched_drug or drug,
+                "reaction": reaction,
+                "is_in_label": True,
+                "is_explicitly_adverse_reaction": primary["is_explicitly_adverse_reaction"],
+                "label_status": primary["label_status"],
+                "exact_fda_document_section": primary["exact_fda_document_section"],
+                "supporting_text": primary["supporting_text"],
+                "classification_of_evidence": primary["classification_of_evidence"],
+                "snippet": primary["supporting_text"],
+                "all_matched_sections": [m["exact_fda_document_section"] for m in found_matches],
+                "source_url": resolved_source_url,
+                "data_source": "openFDA label.json",
+                "retrieved_at": timestamp,
+                "disclaimer": DISCLAIMER
+            }
 
         return {
             "drug": drug,
-            "matched_drug": label_res.get("matched_drug", drug),
+            "matched_drug": matched_drug or drug,
             "reaction": reaction,
             "is_in_label": False,
-            "section": "None",
-            "snippet": f"The term '{reaction}' does not appear in Boxed Warning, Warnings & Precautions, or Adverse Reactions sections.",
-            "source_url": label_res.get("source_url"),
+            "is_explicitly_adverse_reaction": False,
+            "label_status": "UNLABELED",
+            "exact_fda_document_section": "None",
+            "supporting_text": f"The term '{reaction}' does not appear in Boxed Warning, Warnings & Precautions, Adverse Reactions, Contraindications, Indications, or Overdosage sections.",
+            "classification_of_evidence": "Unlabeled in FDA approved prescribing information. Represents a prospective safety signal.",
+            "snippet": f"The term '{reaction}' does not appear in any core FDA label sections.",
+            "all_matched_sections": [],
+            "source_url": resolved_source_url,
             "data_source": "openFDA label.json",
             "retrieved_at": timestamp,
             "disclaimer": DISCLAIMER
         }
+
+    async def check_reaction_in_label(self, drug: str, reaction: str) -> Dict[str, Any]:
+        """
+        Check if a reaction term is present in any FDA label section with strict regulatory section attribution.
+        """
+        timestamp = current_iso_timestamp()
+        label_res = await self.get_label_sections(drug)
+        if not label_res.get("has_label"):
+            return {
+                "drug": drug,
+                "reaction": reaction,
+                "is_in_label": False,
+                "is_explicitly_adverse_reaction": False,
+                "label_status": "UNLABELED",
+                "exact_fda_document_section": "None",
+                "supporting_text": "No official FDA drug label found for this medication or its common synonyms in openFDA.",
+                "classification_of_evidence": "Unverified / Label unavailable",
+                "snippet": "No FDA drug label found for this drug or its common synonyms.",
+                "source_url": label_res.get("source_url", OPENFDA_LABEL_URL),
+                "data_source": "openFDA label.json",
+                "retrieved_at": timestamp,
+                "disclaimer": DISCLAIMER
+            }
+
+        return self.evaluate_reaction_against_sections(
+            drug=drug,
+            reaction=reaction,
+            sections=label_res.get("sections", {}),
+            matched_drug=label_res.get("matched_drug", drug),
+            source_url=label_res.get("source_url")
+        )
+

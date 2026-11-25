@@ -17,6 +17,7 @@ from mcp_server.openfda_client import OpenFDAClient
 from mcp_server.pubmed_client import PubMedClient
 from mcp_server.constants import DISCLAIMER, current_iso_timestamp
 from mcp_server.query_router import parse_clinical_query
+from mcp_server.event_classifier import classify_adverse_event
 
 PORT = int(os.environ.get("MCP_PORT", 8001))
 HOST = os.environ.get("MCP_HOST", "127.0.0.1")
@@ -303,6 +304,41 @@ async def search_pubmed(query: str, max_results: int = 5) -> Dict[str, Any]:
     return await pubmed.search_pubmed(query=query, max_results=max_results)
 
 
+@mcp.tool()
+async def classify_clinical_event(drug: str, reaction: str) -> Dict[str, Any]:
+    """
+    Classify whether an adverse event represents an actual adverse drug reaction,
+    confounding by indication (the underlying disease being treated), medication error,
+    overdose/poisoning, treatment failure/ineffectiveness, or withdrawal effect.
+    
+    WHEN TO USE:
+    Query this to differentiate true adverse reactions from pre-existing conditions
+    or primary drug indications (e.g., Pain for Acetaminophen).
+    
+    INPUTS:
+    - drug: Drug name (e.g. 'Acetaminophen', 'Metformin')
+    - reaction: Event term (e.g. 'Pain', 'Drug ineffective', 'Lactic acidosis')
+    
+    OUTPUTS:
+    - classification: One of ADVERSE_DRUG_REACTION, DRUG_INDICATION, CONFOUNDING_BY_INDICATION,
+      TREATMENT_FAILURE_INEFFECTIVENESS, MEDICATION_ERROR, OVERDOSE_POISONING, WITHDRAWAL_EFFECT
+    - clinical_rationale: Explanation of the biological and epidemiological rationale
+    - is_confounding_risk: Boolean indicating whether the event represents confounding by indication
+    """
+    label_res = await openfda.get_label_sections(drug)
+    indications_text = label_res.get("sections", {}).get("indications_and_usage", "")
+    adverse_text = label_res.get("sections", {}).get("adverse_reactions", "")
+    res = classify_adverse_event(
+        reaction=reaction,
+        drug=drug,
+        indications_text=indications_text,
+        adverse_reactions_text=adverse_text
+    )
+    res["disclaimer"] = DISCLAIMER
+    res["retrieved_at"] = current_iso_timestamp()
+    return res
+
+
 # ==============================================================================
 # LAYER 2: HIGH-LEVEL AGENT WORKFLOW & INVESTIGATION TOOLS
 # Wraps the LangGraph workflow: Planner -> Investigator -> Writer -> Critic -> Human Review.
@@ -369,15 +405,16 @@ async def investigate_signal(
     )
 
     from agent.state import AgentState
+    from agent.graph import make_run_config
 
     run_id = f"mcp_{uuid.uuid4().hex[:12]}"
-    config = {"configurable": {"thread_id": run_id}}
+    # API key travels in the run config (as SecretStr), never in persisted state
+    config = make_run_config(run_id, api_key)
 
     selected_rxns = [target_event] if target_event else []
     initial_state = AgentState(
         drug=target_drug,
         run_id=run_id,
-        api_key=api_key,
         selected_reactions=selected_rxns,
         clinical_intent=parsed.clinical_intent,
         is_placebo_question=parsed.is_placebo_question,
@@ -471,11 +508,27 @@ async def investigate_signal(
             {
                 "reaction": k,
                 "a": v.get("a", 0),
+                "b": v.get("b", 0),
+                "c": v.get("c", 0),
+                "d": v.get("d", 0),
+                "total_drug": v.get("total_drug", 0),
+                "total_reaction": v.get("total_reaction", 0),
                 "prr": v.get("prr", 0.0),
+                "prr_ci_lower": v.get("prr_ci_lower", 0.0),
+                "prr_ci_upper": v.get("prr_ci_upper", 0.0),
                 "ror": v.get("ror", 0.0),
+                "ror_ci_lower": v.get("ror_ci_lower", 0.0),
+                "ror_ci_upper": v.get("ror_ci_upper", 0.0),
                 "chi_square": v.get("chi_square", 0.0),
+                "chi_square_pearson": v.get("chi_square_pearson", v.get("chi_square", 0.0)),
+                "chi_square_yates": v.get("chi_square_yates", 0.0),
                 "signal_flag": v.get("signal_flag", False),
-                "is_in_label": v.get("is_in_label", False)
+                "signal_classification": v.get("signal_classification", "NO_STATISTICAL_SIGNAL"),
+                "event_clinical_type": v.get("event_clinical_type", "ADVERSE_DRUG_REACTION"),
+                "is_in_label": v.get("is_in_label", False),
+                "is_explicitly_adverse_reaction": v.get("is_explicitly_adverse_reaction", False),
+                "label_status": v.get("label_status", "UNLABELED"),
+                "exact_fda_document_section": v.get("exact_fda_document_section", "None")
             }
             for k, v in evidence_dict.items()
         ]
@@ -486,6 +539,8 @@ async def investigate_signal(
             "status": "completed",
             "run_id": run_id,
             "drug": state_vals.get("normalized_drug", drug),
+            "is_combination": state_vals.get("is_combination", False),
+            "active_ingredients": state_vals.get("active_ingredients", []),
             "summary": assessment_data.get("executive_summary", ""),
             "statistics": statistics_list,
             "evidence": evidence_dict,
@@ -538,13 +593,18 @@ async def resume_investigation(
     - run_id: Execution thread identifier returned by investigate_signal (with status 'needs_input')
     - answer: Decision choice: 'approve', 'edit', or 'investigate_more'
     - edited_draft: Optional clinician-edited text (used when answer is 'edit')
-    - groq_api_key: Optional Groq API key
-    
+    - groq_api_key: Groq API key (required for 'investigate_more', which re-runs LLM synthesis;
+      can also be supplied via 'X-Groq-Api-Key' HTTP header or GROQ_API_KEY env).
+      Keys are never persisted, so they must be supplied again on resume.
+
     OUTPUTS:
     - Final validated structured safety assessment report.
     """
+    from agent.graph import make_run_config
+
     graph = get_graph()
-    config = {"configurable": {"thread_id": run_id}}
+    api_key = extract_groq_api_key(groq_api_key, ctx)
+    config = make_run_config(run_id, api_key)
     snapshot = graph.get_state(config)
 
     if not snapshot.values:
@@ -568,6 +628,18 @@ async def resume_investigation(
     clean_action = answer.strip().lower()
     if clean_action not in ("approve", "edit", "investigate_more"):
         clean_action = "approve"
+
+    if clean_action == "investigate_more" and not api_key:
+        return {
+            "status": "missing_api_key",
+            "run_id": run_id,
+            "error": (
+                "Missing Groq API Key. 'investigate_more' re-runs LLM report synthesis. "
+                "API keys are not stored between calls, so please supply it again via the "
+                "'groq_api_key' parameter, the 'X-Groq-Api-Key' HTTP header, or GROQ_API_KEY in the environment."
+            ),
+            "disclaimer": DISCLAIMER
+        }
 
     resume_payload = {
         "action": clean_action,
