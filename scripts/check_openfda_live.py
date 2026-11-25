@@ -1,4 +1,12 @@
+"""Manual live smoke check against the real openFDA API (not part of the pytest suite).
+
+Usage: python scripts/check_openfda_live.py
+"""
+import os
+import sys
 import asyncio
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mcp_server.openfda_client import OpenFDAClient
 
 async def main():

@@ -562,23 +562,28 @@ class OpenFDAClient:
         with strict regulatory hierarchy and section attribution.
         """
         timestamp = current_iso_timestamp()
-        reaction_terms = [reaction.lower()]
-        parts = reaction.lower().split()
-        if len(parts) > 1:
-            reaction_terms.append(" ".join(parts[-2:]))
-            reaction_terms.extend([p for p in parts if len(p) > 3 and p not in {"acute", "chronic", "with", "from"}])
+        rxn_lower = reaction.lower().strip()
+        parts = rxn_lower.split()
 
-        rxn_lower = reaction.lower()
+        # Match in tiers of decreasing specificity. A more specific tier found in ANY
+        # section wins over a looser tier, so e.g. "liver necrosis" (verbatim under
+        # Overdosage) is not misattributed to a Boxed Warning merely mentioning "liver".
+        tier_exact = [rxn_lower]
+        tier_phrase = [" ".join(parts[-2:])] if len(parts) > 2 else []
+        tier_loose = []
+        if len(parts) > 1:
+            tier_loose.extend([p for p in parts if len(p) > 3 and p not in {"acute", "chronic", "with", "from"}])
         if any(h in rxn_lower for h in ["hepatic", "hepatotoxicity", "liver"]):
-            reaction_terms.extend(["liver", "hepatic", "hepatotoxic", "liver failure", "liver injury"])
+            tier_loose.extend(["liver", "hepatic", "hepatotoxic", "liver failure", "liver injury"])
         elif any(k in rxn_lower for k in ["renal", "nephrotoxicity", "kidney"]):
-            reaction_terms.extend(["kidney", "renal", "nephro"])
+            tier_loose.extend(["kidney", "renal", "nephro"])
         elif any(c in rxn_lower for c in ["cardiac", "cardiovascular", "heart"]):
-            reaction_terms.extend(["cardiac", "heart", "myocardial"])
+            tier_loose.extend(["cardiac", "heart", "myocardial"])
         elif any(p in rxn_lower for p in ["pancreatitis", "pancreatic"]):
-            reaction_terms.extend(["pancreatitis", "pancreatic"])
+            tier_loose.extend(["pancreatitis", "pancreatic"])
         elif any(r in rxn_lower for r in ["rhabdomyolysis", "myopathy", "muscle"]):
-            reaction_terms.extend(["rhabdomyolysis", "myopathy", "muscle pain"])
+            tier_loose.extend(["rhabdomyolysis", "myopathy", "muscle pain"])
+        term_tiers = [t for t in (tier_exact, tier_phrase, tier_loose) if t]
 
         section_definitions = [
             ("adverse_reactions", "Adverse Reactions", "LABELED_ADVERSE_REACTION", True,
@@ -597,38 +602,50 @@ class OpenFDAClient:
              "Documented strictly under Overdosage; reflects toxic manifestations observed upon supra-therapeutic exposure.")
         ]
 
-        found_matches = []
+        def find_matches(terms: List[str]) -> List[Dict[str, Any]]:
+            matches = []
+            for sec_key, sec_title, status_code, is_explicit_adr, evidence_class in section_definitions:
+                sec_text = sections.get(sec_key, "")
+                if not sec_text:
+                    continue
+                text_lower = sec_text.lower()
+                for term in terms:
+                    idx = text_lower.find(term)
+                    if idx != -1:
+                        start = max(0, idx - 150)
+                        end = min(len(sec_text), idx + len(term) + 250)
+                        snippet = sec_text[start:end].replace("\n", " ").strip()
+                        if start > 0:
+                            snippet = "..." + snippet
+                        if end < len(sec_text):
+                            snippet = snippet + "..."
+                        snippet = snippet[:490]
+                        matches.append({
+                            "section_key": sec_key,
+                            "exact_fda_document_section": sec_title,
+                            "label_status": status_code,
+                            "is_explicitly_adverse_reaction": is_explicit_adr,
+                            "classification_of_evidence": evidence_class,
+                            "supporting_text": snippet
+                        })
+                        break
+            return matches
 
-        for sec_key, sec_title, status_code, is_explicit_adr, evidence_class in section_definitions:
-            sec_text = sections.get(sec_key, "")
-            if not sec_text:
-                continue
-            text_lower = sec_text.lower()
-            for term in reaction_terms:
-                idx = text_lower.find(term)
-                if idx != -1:
-                    start = max(0, idx - 150)
-                    end = min(len(sec_text), idx + len(term) + 250)
-                    snippet = sec_text[start:end].replace("\n", " ").strip()
-                    if start > 0:
-                        snippet = "..." + snippet
-                    if end < len(sec_text):
-                        snippet = snippet + "..."
-                    snippet = snippet[:490]
-                    found_matches.append({
-                        "section_key": sec_key,
-                        "exact_fda_document_section": sec_title,
-                        "label_status": status_code,
-                        "is_explicitly_adverse_reaction": is_explicit_adr,
-                        "classification_of_evidence": evidence_class,
-                        "supporting_text": snippet
-                    })
-                    break
+        # Primary attribution comes from the most specific tier with any hit;
+        # all_matched_sections lists every section matched at any tier.
+        primary = None
+        all_sections: List[str] = []
+        for terms in term_tiers:
+            tier_matches = find_matches(terms)
+            if tier_matches and primary is None:
+                primary = tier_matches[0]
+            for m in tier_matches:
+                if m["exact_fda_document_section"] not in all_sections:
+                    all_sections.append(m["exact_fda_document_section"])
 
         resolved_source_url = source_url or OPENFDA_LABEL_URL
 
-        if found_matches:
-            primary = found_matches[0]
+        if primary:
             return {
                 "drug": drug,
                 "matched_drug": matched_drug or drug,
@@ -636,11 +653,12 @@ class OpenFDAClient:
                 "is_in_label": True,
                 "is_explicitly_adverse_reaction": primary["is_explicitly_adverse_reaction"],
                 "label_status": primary["label_status"],
+                "section": primary["section_key"],
                 "exact_fda_document_section": primary["exact_fda_document_section"],
                 "supporting_text": primary["supporting_text"],
                 "classification_of_evidence": primary["classification_of_evidence"],
                 "snippet": primary["supporting_text"],
-                "all_matched_sections": [m["exact_fda_document_section"] for m in found_matches],
+                "all_matched_sections": all_sections,
                 "source_url": resolved_source_url,
                 "data_source": "openFDA label.json",
                 "retrieved_at": timestamp,
@@ -654,6 +672,7 @@ class OpenFDAClient:
             "is_in_label": False,
             "is_explicitly_adverse_reaction": False,
             "label_status": "UNLABELED",
+            "section": "None",
             "exact_fda_document_section": "None",
             "supporting_text": f"The term '{reaction}' does not appear in Boxed Warning, Warnings & Precautions, Adverse Reactions, Contraindications, Indications, or Overdosage sections.",
             "classification_of_evidence": "Unlabeled in FDA approved prescribing information. Represents a prospective safety signal.",
@@ -678,6 +697,7 @@ class OpenFDAClient:
                 "is_in_label": False,
                 "is_explicitly_adverse_reaction": False,
                 "label_status": "UNLABELED",
+                "section": "None",
                 "exact_fda_document_section": "None",
                 "supporting_text": "No official FDA drug label found for this medication or its common synonyms in openFDA.",
                 "classification_of_evidence": "Unverified / Label unavailable",

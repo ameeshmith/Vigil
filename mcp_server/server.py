@@ -172,7 +172,7 @@ async def get_faers_totals(drug: str, reaction: str) -> Dict[str, Any]:
 @mcp.tool()
 def compute_disproportionality(a: int, b: int, c: int, d: int) -> Dict[str, Any]:
     """
-    Compute pharmacovigilance disproportionality statistics (PRR, ROR, Yates' Chi-Square).
+    Compute pharmacovigilance disproportionality statistics (PRR, ROR, Pearson & Yates' Chi-Square).
     
     ZERO LLM MATH GUARANTEE:
     All calculations are evaluated strictly in Python with zero division protection.
@@ -182,7 +182,7 @@ def compute_disproportionality(a: int, b: int, c: int, d: int) -> Dict[str, Any]
     A statistical signal is flagged if:
     1. PRR >= 2.0
     2. a >= 3 reports
-    3. Chi-square with Yates' continuity correction >= 4.0
+    3. Pearson chi-square >= 4.0 (Yates' continuity-corrected value is also reported)
     
     INPUTS:
     - a: Reports with target drug and target reaction
@@ -193,8 +193,11 @@ def compute_disproportionality(a: int, b: int, c: int, d: int) -> Dict[str, Any]
     OUTPUTS:
     - prr, prr_ci_lower, prr_ci_upper (95% CI)
     - ror, ror_ci_lower, ror_ci_upper (95% CI)
-    - chi_square (Yates' corrected)
+    - chi_square (Pearson; used for the Evans criterion)
+    - chi_square_pearson, chi_square_yates
     - signal_flag: boolean (Evans criteria met)
+    - signal_classification: STATISTICAL_SIGNAL_DETECTED, POTENTIAL_SIGNAL_REQUIRING_FURTHER_INVESTIGATION,
+      NO_STATISTICAL_SIGNAL, or INSUFFICIENT_DATA
     """
     print(f"[Vigil MCP] compute_disproportionality called: a={a}, b={b}, c={c}, d={d}", file=sys.stderr)
     res = compute_stats(a=a, b=b, c=c, d=d)
@@ -366,7 +369,7 @@ async def investigate_signal(
     INPUTS:
     - drug: Drug name to investigate (e.g. 'Atorvastatin', 'Ozempic')
     - event: Optional specific reaction to investigate (e.g. 'Pancreatitis'). If omitted, top signals are selected.
-    - max_revisions: Max critique-revision cycles (default: 2)
+    - max_revisions: Max critic audit passes per draft, clamped to 1-5 (default: 2 = one rewrite allowed)
     - groq_api_key: Caller's Groq API key (can also be supplied via 'X-Groq-Api-Key' HTTP header or GROQ_API_KEY env)
     
     OUTPUTS:
@@ -416,6 +419,7 @@ async def investigate_signal(
         drug=target_drug,
         run_id=run_id,
         selected_reactions=selected_rxns,
+        max_revisions=max(1, min(int(max_revisions), 5)),
         clinical_intent=parsed.clinical_intent,
         is_placebo_question=parsed.is_placebo_question,
         reported_reactions=parsed.reported_reactions
@@ -708,7 +712,7 @@ async def compare_drugs(
     for a specific adverse reaction event.
     
     ZERO-LLM MATH:
-    Contingency counts, PRR, ROR, 95% CIs, and Yates' Chi-Square are computed purely in Python.
+    Contingency counts, PRR, ROR, 95% CIs, and Pearson/Yates' Chi-Square are computed purely in Python.
     
     INPUTS:
     - drug_a: Name of the first drug (e.g. 'Atorvastatin')
@@ -722,8 +726,11 @@ async def compare_drugs(
     clean_event = event.strip().upper()
     timestamp = current_iso_timestamp()
 
-    parsed_a = await parse_clinical_query(drug_a)
-    parsed_b = await parse_clinical_query(drug_b)
+    api_key = extract_groq_api_key(groq_api_key, ctx)
+    parsed_a, parsed_b = await asyncio.gather(
+        parse_clinical_query(drug_a, api_key=api_key or None),
+        parse_clinical_query(drug_b, api_key=api_key or None),
+    )
 
     if not parsed_a.is_in_domain:
         return {
@@ -767,7 +774,6 @@ async def compare_drugs(
     stats_b = compute_stats(t_b["a"], t_b["b"], t_b["c"], t_b["d"])
 
     # Comparative Narrative (LLM if key present, else deterministic objective summary)
-    api_key = extract_groq_api_key(groq_api_key, ctx)
     narrative = ""
 
     if api_key:
@@ -780,15 +786,15 @@ Drug A ({drug_a}):
 - Reports: {t_a['a']} (Total Drug Reports: {t_a['total_drug']})
 - PRR: {stats_a['prr']} (95% CI: {stats_a['prr_ci_lower']} - {stats_a['prr_ci_upper']})
 - ROR: {stats_a['ror']} (95% CI: {stats_a['ror_ci_lower']} - {stats_a['ror_ci_upper']})
-- Yates Chi2: {stats_a['chi_square']} (Evans Signal: {stats_a['signal_flag']})
-- FDA Label Status: {'Labeled in ' + lbl_a.get('section', '') if lbl_a.get('is_in_label') else 'Unlabeled'}
+- Pearson Chi2: {stats_a['chi_square_pearson']}, Yates Chi2: {stats_a['chi_square_yates']} (Evans Signal: {stats_a['signal_flag']})
+- FDA Label Status: {lbl_a.get('label_status', 'UNLABELED')} (Section: {lbl_a.get('exact_fda_document_section', 'None')})
 
 Drug B ({drug_b}):
 - Reports: {t_b['a']} (Total Drug Reports: {t_b['total_drug']})
 - PRR: {stats_b['prr']} (95% CI: {stats_b['prr_ci_lower']} - {stats_b['prr_ci_upper']})
 - ROR: {stats_b['ror']} (95% CI: {stats_b['ror_ci_lower']} - {stats_b['ror_ci_upper']})
-- Yates Chi2: {stats_b['chi_square']} (Evans Signal: {stats_b['signal_flag']})
-- FDA Label Status: {'Labeled in ' + lbl_b.get('section', '') if lbl_b.get('is_in_label') else 'Unlabeled'}
+- Pearson Chi2: {stats_b['chi_square_pearson']}, Yates Chi2: {stats_b['chi_square_yates']} (Evans Signal: {stats_b['signal_flag']})
+- FDA Label Status: {lbl_b.get('label_status', 'UNLABELED')} (Section: {lbl_b.get('exact_fda_document_section', 'None')})
 
 Highlight relative reporting rates and labeling discrepancies objectively. Do not fabricate numbers.
 """
@@ -808,8 +814,8 @@ Highlight relative reporting rates and labeling discrepancies objectively. Do no
         # Deterministic comparative summary fallback
         sig_a_str = "meets" if stats_a["signal_flag"] else "does not meet"
         sig_b_str = "meets" if stats_b["signal_flag"] else "does not meet"
-        lbl_a_str = f"documented in {lbl_a.get('section')}" if lbl_a.get("is_in_label") else "unlabeled"
-        lbl_b_str = f"documented in {lbl_b.get('section')}" if lbl_b.get("is_in_label") else "unlabeled"
+        lbl_a_str = f"documented in {lbl_a.get('exact_fda_document_section')}" if lbl_a.get("is_in_label") else "unlabeled"
+        lbl_b_str = f"documented in {lbl_b.get('exact_fda_document_section')}" if lbl_b.get("is_in_label") else "unlabeled"
 
         narrative = (
             f"Comparative disproportionality analysis for '{clean_event}': "
@@ -832,7 +838,8 @@ Highlight relative reporting rates and labeling discrepancies objectively. Do no
             "statistics": stats_a,
             "label_status": {
                 "is_in_label": lbl_a.get("is_in_label", False),
-                "section": lbl_a.get("section", "None"),
+                "label_status": lbl_a.get("label_status", "UNLABELED"),
+                "section": lbl_a.get("exact_fda_document_section", "None"),
                 "snippet": lbl_a.get("snippet", "")
             }
         },
@@ -842,7 +849,8 @@ Highlight relative reporting rates and labeling discrepancies objectively. Do no
             "statistics": stats_b,
             "label_status": {
                 "is_in_label": lbl_b.get("is_in_label", False),
-                "section": lbl_b.get("section", "None"),
+                "label_status": lbl_b.get("label_status", "UNLABELED"),
+                "section": lbl_b.get("exact_fda_document_section", "None"),
                 "snippet": lbl_b.get("snippet", "")
             }
         },

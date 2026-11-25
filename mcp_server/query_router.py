@@ -115,11 +115,15 @@ async def parse_clinical_query(query: str, api_key: Optional[str] = None) -> Par
                 is_placebo_question=False
             )
 
-    # 3. Intelligent LLM Semantic Extraction
+    # 3. Intelligent LLM Semantic Extraction (skipped when no real key is available:
+    # a dummy-key call can only fail, and just adds a network round-trip of latency)
+    resolved_key = (api_key or os.environ.get("GROQ_API_KEY", "")).strip()
     try:
+        if not resolved_key:
+            raise RuntimeError("No Groq API key available; using heuristic parser")
         from agent.llm import get_chat_model
         from langchain_core.messages import SystemMessage, HumanMessage
-        llm = get_chat_model(temperature=0.0, api_key=api_key)
+        llm = get_chat_model(temperature=0.0, api_key=resolved_key)
         res = await llm.ainvoke([
             SystemMessage(content=PARSE_SYSTEM_PROMPT),
             HumanMessage(content=f"Query: {clean_q}")
@@ -157,7 +161,8 @@ async def parse_clinical_query(query: str, api_key: Optional[str] = None) -> Par
             raw_query=clean_q
         )
 
-    is_placebo = "placebo" in lower_q or "nocebo" in lower_q or "real" in lower_q
+    # Whole-word match only ("real" must not fire on "really", "cereal", "realize")
+    is_placebo = bool(re.search(r"\b(?:placebo|nocebo|real)\b", lower_q))
 
     return ParsedClinicalQuery(
         is_in_domain=True,

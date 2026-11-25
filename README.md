@@ -4,7 +4,7 @@
 Vigil AI is a production-grade, hosted **Model Context Protocol (MCP)** server and autonomous pharmacovigilance copilot. It combines **LangGraph**, **FastMCP**, **openFDA**, **NCBI PubMed**, and **Groq** to conduct clinical adverse event signal detection with **zero LLM math** and strict regulatory audit trails.
 
 Vigil AI exposes two complementary architectural layers to any MCP client (such as Claude Desktop, Cursor, or custom agents):
-1. **Layer 1: Deterministic Pharmacovigilance Tools** — 6 low-level tools querying openFDA FAERS, official FDA prescribing labels, and PubMed, with disproportionality statistics (PRR, ROR, 95% CI, Yates' $\chi^2$) computed strictly in Python.
+1. **Layer 1: Deterministic Pharmacovigilance Tools** — 6 low-level tools querying openFDA FAERS, official FDA prescribing labels, and PubMed, with disproportionality statistics (PRR, ROR, 95% CI, Pearson & Yates' $\chi^2$) computed strictly in Python.
 2. **Layer 2: Autonomous Agentic Surveillance** — 4 high-level tools running a multi-agent LangGraph pipeline (Planner $\to$ Investigator $\to$ Writer $\to$ Critic $\to$ Human Review) with SQLite checkpoint persistence and real-time MCP progress reporting.
 
 ---
@@ -12,7 +12,7 @@ Vigil AI exposes two complementary architectural layers to any MCP client (such 
 ## 🏛️ Key Invariants & Design Decisions
 
 1. **Zero LLM Math Guarantee**:
-   Large language models frequently hallucinate arithmetic, fractions, and confidence intervals. In Vigil AI, **all statistical metrics** (PRR, ROR, 95% Confidence Intervals, and Yates' Chi-square) are calculated strictly by Python tools. The LLM never computes or approximates statistical figures.
+   Large language models frequently hallucinate arithmetic, fractions, and confidence intervals. In Vigil AI, **all statistical metrics** (PRR, ROR, 95% Confidence Intervals, and Pearson & Yates' Chi-square) are calculated strictly by Python tools. The LLM never computes or approximates statistical figures.
 
 2. **Zero-Quota Protection for Public Hosting**:
    Zero-LLM stats and lookup tools require no API key. Caller-facing agent tools read the caller's key from the `groq_api_key` parameter, the `X-Groq-Api-Key` HTTP header, or the local `GROQ_API_KEY` environment variable.
@@ -75,7 +75,7 @@ graph TD
         FDA_FAERS[("openFDA FAERS event.json")]
         FDA_Label[("openFDA Drug Label label.json")]
         NCBI_PubMed[("NCBI PubMed E-Utilities")]
-        GroqAPI["Groq Llama-3.3-70B API"]
+        GroqAPI["Groq LLM API (GROQ_MODEL)"]
     end
 
     Claude -->|"stdio JSON-RPC"| Router
@@ -103,7 +103,7 @@ graph TD
 |---|---|---|---|
 | `search_faers_reactions` | `drug: str, limit: int = 15` | Retrieves top MedDRA reaction terms and report counts from openFDA FAERS. Call this first to discover candidate safety signals. | openFDA `event.json` |
 | `get_faers_totals` | `drug: str, reaction: str` | Retrieves $2 \times 2$ contingency table counts ($a, b, c, d$) for a specific drug-reaction pair. | openFDA `event.json` |
-| `compute_disproportionality` | `a: int, b: int, c: int, d: int` | Calculates PRR, ROR, 95% CIs, Yates' Chi-square, and Evans signal flag ($PRR \ge 2, a \ge 3, \chi^2 \ge 4$). **Zero LLM math**. | Local Python Math |
+| `compute_disproportionality` | `a: int, b: int, c: int, d: int` | Calculates PRR, ROR, 95% CIs, Pearson & Yates' Chi-square, and Evans signal flag ($PRR \ge 2, a \ge 3$, Pearson $\chi^2 \ge 4$). **Zero LLM math**. | Local Python Math |
 | `get_label_sections` | `drug: str` | Fetches Boxed Warning, Warnings & Precautions, and Adverse Reactions from official package inserts. | openFDA `label.json` |
 | `check_reaction_in_label` | `drug: str, reaction: str` | Checks if an adverse reaction is documented in the label. Returns boolean, section, and context snippet ($< 500$ chars). | openFDA `label.json` |
 | `search_pubmed` | `query: str, max_results: int = 5` | Searches biomedical literature via NCBI E-utilities (esearch + efetch). Use only when an Evans signal is unlisted in the FDA label. | PubMed NCBI |
@@ -191,7 +191,20 @@ To prevent host quota exhaustion, high-level agent tools (`investigate_signal`, 
 2. **HTTP Request Header:** Include the `X-Groq-Api-Key: gsk_...` header in your MCP client connection.
 3. **Local Environment:** Set `GROQ_API_KEY=gsk_...` in your local `.env` or system environment.
 
-*Note: All Layer 1 tools (`search_faers_reactions`, `get_faers_totals`, `compute_disproportionality`, `get_label_sections`, `check_reaction_in_label`, `search_pubmed`) operate completely offline or directly against public APIs without requiring any Groq key.*
+*Note: All Layer 1 tools (`search_faers_reactions`, `get_faers_totals`, `compute_disproportionality`, `get_label_sections`, `check_reaction_in_label`, `search_pubmed`) operate completely offline or directly against public APIs without requiring any Groq key. If a key is available they use it for smarter drug-name resolution (e.g. foreign trade names); without one they fall back to a local heuristic parser with no LLM call.*
+
+**Keys are never persisted.** They are passed to the agent out-of-band (as a masked `SecretStr` in the LangGraph run config) and are not written to SQLite checkpoints or saved run files. Because of this, `resume_investigation(answer="investigate_more")` needs the key supplied again; `approve` and `edit` do not call the LLM and need no key.
+
+### Choosing the model
+
+The Groq model is configurable via environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Planner, writer, query router |
+| `GROQ_CRITIC_MODEL` | `openai/gpt-oss-120b` | Reserved for LLM critic use |
+
+The bundled `render.yaml` deployment overrides both to `llama-3.3-70b-versatile`. If the configured model is unavailable, the client falls back through a list of alternative Groq models.
 
 ---
 
@@ -239,7 +252,7 @@ python -m pytest tests/ -v
 ```
 
 Test coverage includes:
-- **`test_stats.py`**: Benchmark disproportionality math (PRR, ROR, 95% CIs, Yates' $\chi^2$, zero-division protection).
+- **`test_stats.py`**: Benchmark disproportionality math (PRR, ROR, 95% CIs, Pearson & Yates' $\chi^2$, zero-division protection).
 - **`test_mcp_tools.py`**: OpenFDA and PubMed E-utilities integrations with brand/generic fallback handling.
 - **`test_graph.py`**: Multi-agent graph execution, critic auditing, and interrupt handling.
 - **`test_mcp_extended.py`**: All 10 MCP tool schemas, caller-key extraction hierarchy, TTL caching, token-bucket rate limiting, `compare_drugs`, HITL interrupt $\to$ resume cycle, progress notifications, and stdio smoke test using the official MCP Client SDK.

@@ -112,6 +112,8 @@ class AgentState(BaseModel):
     critic_feedback: str = ""
     critic_passes: bool = False
     critic_loop_count: int = 0
+    # Max critic passes per drafting round (1 = no rewrites; 2 = one rewrite, ...)
+    max_revisions: int = 2
     review_status: str = "pending"  # "pending", "approved", "edited", "investigate_more"
     needs_human_review: bool = False
     human_review_reason: str = ""

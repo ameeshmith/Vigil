@@ -36,6 +36,13 @@ def add_event(state: AgentState, node: str, event_type: str, message: str, data:
 
 API_KEY_CONFIG_FIELD = "groq_api_key"
 
+# Label statuses that document a reaction as an established risk of the drug
+LABELED_RISK_STATUSES = {
+    "LABELED_ADVERSE_REACTION",
+    "LABELED_BOXED_WARNING",
+    "LABELED_WARNING_PRECAUTION",
+}
+
 def make_run_config(thread_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
     """
     Build a LangGraph run config carrying the caller's API key out-of-band.
@@ -208,6 +215,16 @@ async def planner_node(state: AgentState, config: Optional[RunnableConfig] = Non
     if not state.candidate_reactions:
         return {"selected_reactions": []}
 
+    # Honor reactions the user explicitly asked about (event= param or symptoms parsed
+    # from the query). These are kept verbatim even if outside the FAERS top-N list.
+    if state.selected_reactions:
+        user_selected = list(dict.fromkeys(r.strip().upper() for r in state.selected_reactions if r.strip()))[:5]
+        add_event(state, "planner", "node_end", f"Using user-specified reactions for investigation: {', '.join(user_selected)}", {
+            "selected_reactions": user_selected,
+            "source": "user"
+        })
+        return {"selected_reactions": user_selected, "events": state.events}
+
     candidate_text = "\n".join([f"- {r['reaction']}: {r['count']} reports" for r in state.candidate_reactions[:15]])
     
     prompt = f"""You are a pharmacovigilance safety scientist.
@@ -248,15 +265,15 @@ Example: ["RHABDOMYOLYSIS", "ACUTE KIDNEY INJURY", "HEPATIC ENZYME INCREASED"]
         # Fallback to top 4 candidate reactions
         selected = [r["reaction"] for r in state.candidate_reactions[:4]]
 
-    # Ensure reactions exist in candidates and limit to at most 5
+    # Keep only reactions that actually exist in the FAERS candidates (drop LLM inventions)
     valid_candidates = {r["reaction"].upper(): r["reaction"] for r in state.candidate_reactions}
     cleaned_selected = []
+    if not isinstance(selected, list):
+        selected = []
     for s in selected:
         s_upper = str(s).strip().upper()
         if s_upper in valid_candidates and valid_candidates[s_upper] not in cleaned_selected:
             cleaned_selected.append(valid_candidates[s_upper])
-        elif len(cleaned_selected) < 5 and str(s).strip() not in cleaned_selected:
-            cleaned_selected.append(str(s).strip())
 
     if not cleaned_selected:
         cleaned_selected = [r["reaction"] for r in state.candidate_reactions[:3]]
@@ -282,16 +299,40 @@ async def investigator_node(state: AgentState) -> Dict[str, Any]:
       4. classify_adverse_event -> distinguishes true ADR from indication confounding, error, overdose, ineffectiveness
       5. search_pubmed -> queries peer-reviewed biomedical literature for corroborating evidence
     """
-    add_event(state, "investigator", "node_start", f"Beginning rigorous statistical and regulatory investigation for {len(state.selected_reactions)} reactions...")
     drug = state.normalized_drug
     evidence_map = dict(state.evidence)
+    selected = list(state.selected_reactions)
+    extra_updates: Dict[str, Any] = {}
+
+    # Human reviewer asked to deepen surveillance: extend to the next uninvestigated
+    # FAERS candidates, and reset the critic loop + review gate for the new round.
+    if state.review_status == "investigate_more":
+        investigated = {r.upper() for r in evidence_map}
+        additional = [
+            r["reaction"] for r in state.candidate_reactions
+            if r["reaction"].upper() not in investigated and r["reaction"].upper() not in {s.upper() for s in selected}
+        ][:3]
+        selected = selected + additional
+        extra_updates = {
+            "selected_reactions": selected,
+            "review_status": "pending",
+            "critic_loop_count": 0,
+            "critic_passes": False,
+            "critic_feedback": "",
+        }
+        msg = (f"Deepening investigation with {len(additional)} additional reactions: {', '.join(additional)}"
+               if additional else "Deepening requested, but no further FAERS candidate reactions remain; re-auditing existing evidence.")
+        add_event(state, "investigator", "node_step", msg, {"additional_reactions": additional})
+
+    to_investigate = [r for r in selected if r not in evidence_map]
+    add_event(state, "investigator", "node_start", f"Beginning rigorous statistical and regulatory investigation for {len(to_investigate)} reactions...")
 
     # Fetch complete label context once for clinical event classification
     label_meta = await openfda.get_label_sections(drug)
     indications_text = label_meta.get("sections", {}).get("indications_and_usage", "")
     adverse_text = label_meta.get("sections", {}).get("adverse_reactions", "")
 
-    for reaction in state.selected_reactions:
+    for reaction in to_investigate:
         # Step 1: Query FAERS 2x2 contingency counts
         add_event(state, "investigator", "tool_call", f"Calculating 2x2 contingency totals for {reaction}", {
             "tool": "get_faers_totals",
@@ -429,7 +470,8 @@ async def investigator_node(state: AgentState) -> Dict[str, Any]:
     add_event(state, "investigator", "node_end", f"Investigation completed for {len(evidence_map)} reactions.")
     return {
         "evidence": evidence_map,
-        "events": state.events
+        "events": state.events,
+        **extra_updates
     }
 
 async def writer_node(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
@@ -663,8 +705,8 @@ async def critic_node(state: AgentState) -> Dict[str, Any]:
         }
 
 def route_critic(state: AgentState) -> Literal["writer", "human_review"]:
-    """Route after critic: if passed or exceeded 2 loops, proceed to human review; otherwise revise with writer."""
-    if state.critic_passes or state.critic_loop_count >= 2:
+    """Route after critic: if passed or the max_revisions budget is spent, proceed to human review; otherwise revise."""
+    if state.critic_passes or state.critic_loop_count >= max(1, state.max_revisions):
         return "human_review"
     return "writer"
 
@@ -672,7 +714,14 @@ async def human_review_node(state: AgentState) -> Dict[str, Any]:
     """LangGraph interrupt before finalizing if any signal is unlabeled or evidence is thin."""
     add_event(state, "human_review", "node_start", "Evaluating human review criteria...")
     
-    has_unlabeled_signal = any(ev.signal_flag and not ev.is_in_label for ev in state.evidence.values())
+    # A signal only counts as "labeled" if the label documents it as a risk. A match that
+    # appears only under Indications, Overdosage, Contraindications or Drug Interactions
+    # does not establish it as a known adverse reaction, so it still needs human review.
+    unlabeled_signals = [
+        ev.reaction for ev in state.evidence.values()
+        if ev.signal_flag and ev.label_status not in LABELED_RISK_STATUSES
+    ]
+    has_unlabeled_signal = bool(unlabeled_signals)
     thin_evidence = any(ev.a < 10 for ev in state.evidence.values())
     
     needs_review = has_unlabeled_signal or thin_evidence
@@ -680,7 +729,7 @@ async def human_review_node(state: AgentState) -> Dict[str, Any]:
     if needs_review and state.review_status == "pending":
         reasons = []
         if has_unlabeled_signal:
-            reasons.append("Unlabeled statistical safety signal detected")
+            reasons.append(f"Unlabeled statistical safety signal detected: {', '.join(unlabeled_signals)}")
         if thin_evidence:
             reasons.append("Low report count (<10 reports)")
         reason_str = " & ".join(reasons)
@@ -690,7 +739,7 @@ async def human_review_node(state: AgentState) -> Dict[str, Any]:
         
         add_event(state, "human_review", "interrupt", f"Pausing for human review: {reason_str}", {
             "reason": reason_str,
-            "unlabeled_signals": [ev.reaction for ev in state.evidence.values() if ev.signal_flag and not ev.is_in_label]
+            "unlabeled_signals": unlabeled_signals
         })
         
         # LangGraph interrupt

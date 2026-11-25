@@ -148,6 +148,14 @@ async def test_compare_drugs_deterministic():
         assert "disclaimer" in result
 
 
+def _mock_graph(astream_fn, snapshot):
+    """Stand-in for the lazily built LangGraph returned by server.get_graph()."""
+    graph = MagicMock()
+    graph.astream = MagicMock(side_effect=astream_fn)
+    graph.get_state = MagicMock(return_value=snapshot)
+    return graph
+
+
 # 6. Test Human-in-the-Loop Interrupt & Resume Flow
 @pytest.mark.asyncio
 async def test_hitl_needs_input_and_resume():
@@ -173,8 +181,7 @@ async def test_hitl_needs_input_and_resume():
     async def mock_astream_paused(initial_state, config, stream_mode="updates"):
         yield {"writer": {"draft": "Draft text"}}
 
-    with patch("mcp_server.server.GRAPH.astream", side_effect=mock_astream_paused), \
-         patch("mcp_server.server.GRAPH.get_state", return_value=mock_snapshot_paused):
+    with patch("mcp_server.server.get_graph", return_value=_mock_graph(mock_astream_paused, mock_snapshot_paused)):
 
         res = await investigate_signal(drug="Atorvastatin", groq_api_key="dummy_key")
         assert res["status"] == "needs_input"
@@ -199,8 +206,7 @@ async def test_hitl_needs_input_and_resume():
     async def mock_astream_resumed(cmd, config, stream_mode="updates"):
         yield {"human_review": {"review_status": "approved"}}
 
-    with patch("mcp_server.server.GRAPH.astream", side_effect=mock_astream_resumed), \
-         patch("mcp_server.server.GRAPH.get_state", return_value=mock_snapshot_resumed):
+    with patch("mcp_server.server.get_graph", return_value=_mock_graph(mock_astream_resumed, mock_snapshot_resumed)):
 
         resume_res = await resume_investigation(run_id=res["run_id"], answer="approve")
         assert resume_res["status"] == "completed"
@@ -236,8 +242,7 @@ async def test_progress_notifications():
         yield {"writer": {}}
         yield {"critic": {}}
 
-    with patch("mcp_server.server.GRAPH.astream", side_effect=mock_astream), \
-         patch("mcp_server.server.GRAPH.get_state", return_value=mock_snapshot):
+    with patch("mcp_server.server.get_graph", return_value=_mock_graph(mock_astream, mock_snapshot)):
 
         res = await investigate_signal(drug="Simvastatin", groq_api_key="dummy_key", ctx=mock_ctx)
         assert res["status"] == "completed"
